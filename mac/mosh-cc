@@ -1,0 +1,24 @@
+#!/bin/bash
+# mosh-cc HOST [mosh options...]: mosh to HOST so that Claude Code's images show in
+# this iTerm2 tab, tmux on the server included. The images travel over ssh beside
+# mosh: the server's ccimg spools them, ~/.local/share/mosh-cc/watch.py hands them
+# to this tab.
+#
+# MOSH_CC_PYTHON: the Python that has the iterm2 module (default: python3 on PATH).
+set -u
+host="${1:?usage: mosh-cc HOST [mosh options]}"
+shift
+session="${ITERM_SESSION_ID:-}"
+session="${session##*:}"
+if [ -z "$session" ]; then
+  echo "mosh-cc: not in iTerm2, so no images; running plain mosh" >&2
+  exec mosh "$@" "$host"
+fi
+logdir="$HOME/Library/Logs/mosh-cc"
+mkdir -p "$logdir"
+log="$logdir/$(date +%Y%m%d-%H%M%S)-$session.log"
+"${MOSH_CC_PYTHON:-python3}" "$HOME/.local/share/mosh-cc/watch.py" "$host" "$session" "$log" \
+  >/dev/null 2>>"$log" &
+watcher=$!
+trap 'kill $watcher 2>/dev/null' EXIT
+mosh "$@" "$host"

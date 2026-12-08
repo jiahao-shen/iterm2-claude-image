@@ -1,0 +1,330 @@
+#!/usr/bin/env python3
+"""ccimg: run Claude Code in a pty so its images also reach a terminal behind mosh.
+
+Claude Code draws a picture as kitty graphics: a transmission (ESC _ G ... ESC \\),
+inside tmux wrapped in a passthrough (ESC P tmux; ... ESC \\), plus Unicode
+placeholder cells. mosh carries the cells but drops the transmission. ccimg copies
+each transmission into ~/.cache/ccimg/<pid>.apc; ccimg-follow streams those files
+over ssh to the Mac, where mosh-cc hands them to iTerm2.
+
+A transmission that names a file on this machine (t=f, t=t) is rewritten to carry
+the file's bytes, both in the spool and on the way to the terminal, since the
+terminal is on another machine. Everything else passes through unchanged.
+
+CCIMG_DEBUG=<file> also records the raw output of Claude Code there."""
+import base64
+import errno
+import fcntl
+import os
+import pty
+import random
+import re
+import select
+import signal
+import sys
+import termios
+import tty
+
+SPOOL_DIR = os.path.expanduser("~/.cache/ccimg")
+APC = b"\x1b_G"
+DCS = b"\x1bPtmux;"
+ST = b"\x1b\\"
+
+
+def find_claude():
+    for folder in [os.path.expanduser("~/.local/bin")] + os.environ.get("PATH", "").split(":"):
+        candidate = os.path.join(folder, "claude")
+        if os.access(candidate, os.X_OK) and os.path.realpath(candidate) != os.path.realpath(__file__):
+            return candidate
+    sys.exit("ccimg: claude not found")
+
+
+def inline(command):
+    """One APC command, with a named file replaced by its bytes (chunked)."""
+    body = command[3:-2]
+    control, _, payload = body.partition(b";")
+    keys = dict(kv.split(b"=", 1) for kv in control.split(b",") if b"=" in kv)
+    medium = keys.get(b"t", b"d")
+    if medium not in (b"f", b"t"):
+        return command
+    try:
+        name = base64.b64decode(payload).decode()
+        with open(name, "rb") as handle:
+            data = handle.read()
+        if medium == b"t" and "tty-graphics-protocol" in name:
+            os.unlink(name)
+    except (OSError, ValueError):
+        return b""
+    for key in (b"t", b"S", b"O", b"m"):
+        keys.pop(key, None)
+    keys[b"q"] = b"2"
+    encoded = base64.b64encode(data)
+    chunks = [encoded[i:i + 4096] for i in range(0, len(encoded), 4096)] or [b""]
+    out = []
+    for index, chunk in enumerate(chunks):
+        more = b"1" if index < len(chunks) - 1 else b"0"
+        head = (b",".join(k + b"=" + v for k, v in keys.items()) + b",m=" + more) if index == 0 else b"m=" + more
+        out.append(APC + head + b";" + chunk + ST)
+    return b"".join(out)
+
+
+def dcs_end(buf, start):
+    """Index just past the ST closing the tmux passthrough at start, or -1."""
+    i = start + len(DCS)
+    while True:
+        i = buf.find(b"\x1b", i)
+        if i < 0 or i + 1 >= len(buf):
+            return -1
+        if buf[i + 1:i + 2] == b"\x1b":  # a doubled ESC inside the passthrough
+            i += 2
+        elif buf[i + 1:i + 2] == b"\\":
+            return i + 2
+        else:
+            i += 1
+
+
+def apcs(data):
+    """Every whole APC command in data."""
+    out = []
+    pos = 0
+    while True:
+        start = data.find(APC, pos)
+        if start < 0:
+            return out
+        end = data.find(ST, start)
+        if end < 0:
+            return out
+        out.append(data[start:end + 2])
+        pos = end + 2
+
+
+PLACEHOLDER = "\U0010EEEE".encode()
+SGR_BEFORE_CELL = re.compile(rb"\x1b\[([0-9;:]*)m(?=" + re.escape(PLACEHOLDER) + rb")")
+
+
+class Ids:
+    """Claude Code numbers its pictures per process, inside tmux from 1 up; two
+    sessions would show each other's pictures. Each number gets a random 24-bit one
+    of its own, in the transmissions and in the colour of the image cells."""
+
+    def __init__(self):
+        self.map = {}
+        self.used = set()
+
+    def get(self, old):
+        if old not in self.map:
+            new = random.randrange(0x010000, 0x1000000)
+            while new in self.used:
+                new = random.randrange(0x010000, 0x1000000)
+            self.used.add(new)
+            self.map[old] = new
+        return self.map[old]
+
+    def command(self, command):
+        """An APC command with its image number (i=) replaced."""
+        control, sep, rest = command[3:].partition(b";")
+        parts = control.split(b",")
+        for index, part in enumerate(parts):
+            if part.startswith(b"i=") and part[2:].isdigit():
+                parts[index] = b"i=%d" % self.get(int(part[2:]))
+        return APC + b",".join(parts) + sep + rest
+
+    def sgr(self, match):
+        """An SGR before image cells with its foreground (the image number) replaced."""
+        params = match.group(1).split(b";")
+        out = []
+        i = 0
+        while i < len(params):
+            p = params[i]
+            if p == b"38" and i + 2 < len(params) and params[i + 1] == b"5":
+                old, i = int(params[i + 2] or 0), i + 3
+            elif p == b"38" and i + 4 < len(params) and params[i + 1] == b"2":
+                r, g, b = (int(x or 0) for x in params[i + 2:i + 5])
+                old, i = (r << 16) | (g << 8) | b, i + 5
+            elif p.startswith(b"38:5:"):
+                old, i = int(p.split(b":")[2] or 0), i + 1
+            elif p.startswith(b"38:2:"):
+                fields = [x for x in p.split(b":")[2:]]
+                r, g, b = (int(x or 0) for x in fields[-3:])
+                old, i = (r << 16) | (g << 8) | b, i + 1
+            else:
+                out.append(p)
+                i += 1
+                continue
+            new = self.get(old)
+            out.append(b"38;2;%d;%d;%d" % (new >> 16, (new >> 8) & 255, new & 255))
+        return b"\x1b[" + b";".join(out) + b"m"
+
+
+class Filter:
+    def __init__(self, spool):
+        self.spool = spool
+        self.pending = b""  # an unfinished APC or passthrough
+        self.carry = b""  # text held back: it may end in an SGR before image cells
+        self.ids = Ids()
+
+    def text(self, data, final=False):
+        """Text for the terminal, the image-cell colours renumbered."""
+        text = self.carry + data
+        keep = len(text)
+        if not final:
+            last = text.rfind(b"\x1b")
+            if last >= 0 and len(text) - last < 64 and PLACEHOLDER not in text[last:]:
+                keep = last
+        self.carry = text[keep:]
+        return SGR_BEFORE_CELL.sub(self.ids.sgr, text[:keep])
+
+    def flush(self):
+        """The held-back text, when nothing more came."""
+        return self.text(b"", final=True)
+
+    def feed(self, data):
+        """The bytes for the terminal; transmissions are copied to the spool."""
+        return b"".join(self.raw(data))
+
+    def raw(self, data):
+        for kind, piece in self.split(data):
+            if kind == "text":
+                yield self.text(piece)
+            else:
+                yield self.text(b"", final=True)
+                yield piece
+        self.spool.flush()
+
+    def split(self, data):
+        """("text", bytes) and ("seq", bytes) pieces, transmissions spooled."""
+        buf = self.pending + data
+        self.pending = b""
+        out = []
+        pos = 0
+        while True:
+            a = buf.find(APC, pos)
+            d = buf.find(DCS, pos)
+            starts = [s for s in (a, d) if s >= 0]
+            if not starts:
+                # hold back a tail that may begin a sequence
+                keep = 0
+                for size in range(1, len(DCS)):
+                    tail = buf[len(buf) - size:]
+                    if DCS.startswith(tail) or APC.startswith(tail):
+                        keep = size
+                out.append(("text", buf[pos:len(buf) - keep]))
+                self.pending = buf[len(buf) - keep:]
+                break
+            start = min(starts)
+            out.append(("text", buf[pos:start]))
+            if start == a:
+                end = buf.find(ST, start)
+                if end < 0:
+                    self.pending = buf[start:]
+                    break
+                command = self.convert(buf[start:end + 2])
+                self.spool.write(command)
+                out.append(("seq", command))
+                pos = end + 2
+            else:
+                end = dcs_end(buf, start)
+                if end < 0:
+                    self.pending = buf[start:]
+                    break
+                inner = buf[start + len(DCS):end - 2].replace(b"\x1b\x1b", b"\x1b")
+                if APC in inner:
+                    commands = [self.convert(c) for c in apcs(inner)]
+                    for command in commands:
+                        self.spool.write(command)
+                    rewritten = b"".join(commands)
+                    out.append(("seq", DCS + rewritten.replace(b"\x1b", b"\x1b\x1b") + ST))
+                else:
+                    out.append(("seq", buf[start:end]))
+                pos = end
+        return out
+
+    def convert(self, command):
+        """A transmission made fit for a terminal on another machine, renumbered."""
+        inlined = inline(command)
+        return b"".join(self.ids.command(c) for c in apcs(inlined))
+
+
+def write_all(fd, data):
+    while data:
+        try:
+            written = os.write(fd, data)
+        except InterruptedError:
+            continue
+        data = data[written:]
+
+
+def main():
+    claude = find_claude()
+    args = sys.argv[1:]
+    if not sys.stdout.isatty() or not sys.stdin.isatty():
+        os.execv(claude, [claude] + args)
+
+    os.makedirs(SPOOL_DIR, mode=0o700, exist_ok=True)
+    spool_path = os.path.join(SPOOL_DIR, "%d.apc" % os.getpid())
+    spool = open(spool_path, "wb")
+    debug = open(os.environ["CCIMG_DEBUG"], "wb") if os.environ.get("CCIMG_DEBUG") else None
+
+    env = dict(os.environ, CLAUDE_CODE_FORCE_TERMINAL_IMAGES="1")
+    env.pop("CCIMG_DEBUG", None)
+    argv = [claude, "--settings", '{"tui":"fullscreen"}'] + args
+
+    pid, fd = pty.fork()
+    if pid == 0:
+        os.execve(claude, argv, env)
+
+    def resize(*_):
+        try:
+            size = fcntl.ioctl(sys.stdout.fileno(), termios.TIOCGWINSZ, b"\0" * 8)
+            fcntl.ioctl(fd, termios.TIOCSWINSZ, size)
+            os.kill(pid, signal.SIGWINCH)
+        except OSError:
+            pass
+
+    signal.signal(signal.SIGWINCH, resize)
+    resize()
+    stdin = sys.stdin.fileno()
+    saved = termios.tcgetattr(stdin)
+    tty.setraw(stdin)
+    flt = Filter(spool)
+    try:
+        while True:
+            try:
+                ready, _, _ = select.select([fd, stdin], [], [], 0.03 if flt.carry else None)
+            except InterruptedError:
+                continue
+            if not ready:
+                write_all(sys.stdout.fileno(), flt.flush())
+                continue
+            if stdin in ready:
+                data = os.read(stdin, 65536)
+                if not data:
+                    break
+                write_all(fd, data)
+            if fd in ready:
+                try:
+                    data = os.read(fd, 65536)
+                except OSError as problem:
+                    if problem.errno == errno.EIO:
+                        break
+                    raise
+                if not data:
+                    break
+                if debug:
+                    debug.write(data)
+                    debug.flush()
+                write_all(sys.stdout.fileno(), flt.feed(data))
+        write_all(sys.stdout.fileno(), flt.flush())
+    finally:
+        termios.tcsetattr(stdin, termios.TCSADRAIN, saved)
+        spool.close()
+        try:
+            os.unlink(spool_path)
+        except OSError:
+            pass
+    _, status = os.waitpid(pid, 0)
+    sys.exit(os.waitstatus_to_exitcode(status))
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,81 @@
+#!/usr/bin/env python3
+"""ccimg-follow: stream the image transmissions of every running ccimg to stdout.
+
+Starts with everything already spooled (so a new connection sees the pictures on
+screen), then follows each file as it grows. Only whole transmissions are written
+(through the chunk with m=0), so two Claude Code processes never interleave. A spool
+whose process is gone is removed."""
+import glob
+import os
+import sys
+import time
+
+SPOOL_DIR = os.path.expanduser("~/.cache/ccimg")
+APC = b"\x1b_G"
+ST = b"\x1b\\"
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def main():
+    os.makedirs(SPOOL_DIR, mode=0o700, exist_ok=True)
+    state = {}  # path -> [offset, pending bytes, group]
+    out = sys.stdout.buffer
+    while True:
+        for path in glob.glob(os.path.join(SPOOL_DIR, "*.apc")):
+            name = os.path.basename(path)[:-4]
+            if not name.isdigit() or not alive(int(name)):
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+                state.pop(path, None)
+                continue
+            entry = state.setdefault(path, [0, b"", []])
+            try:
+                size = os.path.getsize(path)
+                if size < entry[0]:
+                    entry[:] = [0, b"", []]
+                if size == entry[0]:
+                    continue
+                with open(path, "rb") as handle:
+                    handle.seek(entry[0])
+                    data = handle.read(size - entry[0])
+            except OSError:
+                continue
+            entry[0] += len(data)
+            buf = entry[1] + data
+            pos = 0
+            while True:
+                start = buf.find(APC, pos)
+                end = buf.find(ST, start) if start >= 0 else -1
+                if start < 0 or end < 0:
+                    break
+                command = buf[start:end + 2]
+                entry[2].append(command)
+                control = command[3:].split(b";", 1)[0].split(b",")
+                if b"m=1" not in control:
+                    out.write(b"".join(entry[2]))
+                    out.flush()
+                    entry[2] = []
+                pos = end + 2
+            entry[1] = buf[pos:]
+        for path in list(state):
+            if not os.path.exists(path):
+                state.pop(path)
+        time.sleep(0.2)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (BrokenPipeError, KeyboardInterrupt):
+        pass
