@@ -113,3 +113,7 @@ python3 tests/test_mosh_cc.py
 ```
 
 测试包括：截取和原样转发（随机切分 500 次）、编号改写、文件路径改写，以及 `q=2` 静音。
+
+## 许可证
+
+MIT，见 [LICENSE](LICENSE)。
