@@ -37,7 +37,14 @@ def quiet(command):
     return b"\x1b_G" + b",".join(parts) + (sep + rest if sep else rest)
 
 
-async def follow(session):
+class TabGone(Exception):
+    pass
+
+
+async def follow(app):
+    session = app.get_session_by_id(SESSION)
+    if session is None:
+        raise TabGone()
     command = "exec ~/.local/bin/ccimg-follow"
     process = await asyncio.create_subprocess_exec(
         "ssh", "-o", "BatchMode=yes", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
@@ -47,7 +54,13 @@ async def follow(session):
     group = []
     try:
         while True:
-            data = await process.stdout.read(65536)
+            try:
+                data = await asyncio.wait_for(process.stdout.read(65536), timeout=5)
+            except asyncio.TimeoutError:
+                # nothing came: check that the tab is still there
+                if app.get_session_by_id(SESSION) is None:
+                    raise TabGone()
+                continue
             if not data:
                 break
             buf += data
@@ -71,13 +84,12 @@ async def main(connection):
     app = await iterm2.async_get_app(connection)
     delay = 1
     while True:
-        session = app.get_session_by_id(SESSION)
-        if session is None:
+        try:
+            await follow(app)
+            delay = 1
+        except TabGone:
             log("tab gone, exiting")
             return
-        try:
-            await follow(session)
-            delay = 1
         except Exception as problem:
             log("follow failed: %r" % (problem,))
         await asyncio.sleep(delay)

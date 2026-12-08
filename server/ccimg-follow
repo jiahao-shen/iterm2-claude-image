@@ -7,6 +7,7 @@ screen), then follows each file as it grows. Only whole transmissions are writte
 whose process is gone is removed."""
 import glob
 import os
+import select
 import sys
 import time
 
@@ -25,11 +26,21 @@ def alive(pid):
         return True
 
 
+def reader_gone(poller):
+    """Whether the other end of stdout (ssh, hence the Mac) has gone away. Without
+    this check a follower with no new pictures to write would never notice."""
+    return any(event & (select.POLLERR | select.POLLHUP) for _, event in poller.poll(0))
+
+
 def main():
     os.makedirs(SPOOL_DIR, mode=0o700, exist_ok=True)
     state = {}  # path -> [offset, pending bytes, group]
     out = sys.stdout.buffer
+    poller = select.poll()
+    poller.register(sys.stdout.fileno(), select.POLLERR | select.POLLHUP)
     while True:
+        if reader_gone(poller):
+            return
         for path in glob.glob(os.path.join(SPOOL_DIR, "*.apc")):
             name = os.path.basename(path)[:-4]
             if not name.isdigit() or not alive(int(name)):
