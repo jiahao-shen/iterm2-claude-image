@@ -10,8 +10,16 @@ echo "== Mac 端"
 mkdir -p ~/.local/bin ~/.local/share/mosh-cc
 install -m 755 mac/mosh-cc ~/.local/bin/mosh-cc
 install -m 644 mac/watch.py ~/.local/share/mosh-cc/watch.py
-"${MOSH_CC_PYTHON:-python3}" -c "import iterm2" 2>/dev/null \
-  || echo "提示：${MOSH_CC_PYTHON:-python3} 里没有 iterm2 模块，请 pip install iterm2，或设置 MOSH_CC_PYTHON"
+if [ -n "${MOSH_CC_PYTHON:-}" ]; then
+  "$MOSH_CC_PYTHON" -c "import iterm2" 2>/dev/null || echo "提示：$MOSH_CC_PYTHON 里没有 iterm2 模块"
+elif python3 -c "import iterm2" 2>/dev/null; then
+  echo "使用 python3 里已有的 iterm2 模块"
+else
+  echo "python3 里没有 iterm2 模块，在 ~/.local/share/mosh-cc/venv 建虚拟环境安装"
+  python3 -m venv ~/.local/share/mosh-cc/venv
+  ~/.local/share/mosh-cc/venv/bin/python -m pip install -q iterm2
+  ~/.local/share/mosh-cc/venv/bin/python -c "import iterm2" && echo "iterm2 模块已装进虚拟环境"
+fi
 echo "已安装 ~/.local/bin/mosh-cc 和 ~/.local/share/mosh-cc/watch.py"
 
 [ $# -ge 1 ] || exit 0

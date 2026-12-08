@@ -64,7 +64,7 @@ iTerm2 收到图片数据，又看到 mosh 传来的占位字符，就在对应�
    ```
    python3 -m pip install iterm2
    ```
-   也可以设置 `MOSH_CC_PYTHON=/path/to/python3` 指定别的 Python。在 anaconda 里，最新版的 `iterm2` 和 mitmproxy 9 对 protobuf 版本要求冲突，可以用 `pip install "iterm2==2.30" "protobuf<5"`。
+   如果 python3 不允许直接 pip 安装（比如 Homebrew 的 Python，PEP 668），`install.sh` 会自动在 `~/.local/share/mosh-cc/venv` 建一个虚拟环境装进去，`mosh-cc` 会优先使用它。也可以设置 `MOSH_CC_PYTHON=/path/to/python3` 指定别的 Python。在 anaconda 里，最新版的 `iterm2` 和 mitmproxy 9 对 protobuf 版本要求冲突，可以用 `pip install "iterm2==2.30" "protobuf<5"`。
 
 3. **服务器上的 inline-images 插件**（可选，但 `imgcat` 的图片要靠它）：
    ```

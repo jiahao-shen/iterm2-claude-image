@@ -4,7 +4,8 @@
 # mosh: the server's ccimg spools them, ~/.local/share/mosh-cc/watch.py hands them
 # to this tab.
 #
-# MOSH_CC_PYTHON: the Python that has the iterm2 module (default: python3 on PATH).
+# MOSH_CC_PYTHON: the Python that has the iterm2 module (default: the venv that
+# install.sh makes when python3 lacks it, else python3 on PATH).
 set -u
 host="${1:?usage: mosh-cc HOST [mosh options]}"
 shift
@@ -17,7 +18,12 @@ fi
 logdir="$HOME/Library/Logs/mosh-cc"
 mkdir -p "$logdir"
 log="$logdir/$(date +%Y%m%d-%H%M%S)-$session.log"
-"${MOSH_CC_PYTHON:-python3}" "$HOME/.local/share/mosh-cc/watch.py" "$host" "$session" "$log" \
+python="${MOSH_CC_PYTHON:-}"
+if [ -z "$python" ]; then
+  python="$HOME/.local/share/mosh-cc/venv/bin/python"
+  [ -x "$python" ] || python=python3
+fi
+"$python" "$HOME/.local/share/mosh-cc/watch.py" "$host" "$session" "$log" \
   >/dev/null 2>>"$log" &
 watcher=$!
 trap 'kill $watcher 2>/dev/null' EXIT
